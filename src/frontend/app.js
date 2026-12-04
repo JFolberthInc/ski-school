@@ -23,6 +23,7 @@ const PROGRESS_MESSAGES = {
 const encoder = new TextEncoder();
 const history = [];
 let pendingReply = null;
+let agentSessionId = null;
 const markdown = new Marked({
   gfm: true,
   renderer: {
@@ -157,7 +158,9 @@ function appendMessage(role, text, model = null) {
 function messageBody(message) {
   const exchanges = history.slice();
   while (true) {
-    const body = JSON.stringify({ message, history: exchanges });
+    const request = { message, history: exchanges };
+    if (agentSessionId !== null) request.agent_session_id = agentSessionId;
+    const body = JSON.stringify(request);
     if (encoder.encode(body).byteLength <= MAX_REQUEST_BYTES) return body;
     if (exchanges.length === 0) throw new Error("The chat request is too large.");
     exchanges.shift();
@@ -234,7 +237,11 @@ async function submitMessage(text) {
     for await (const { event, data } of readEvents(result)) {
       if (pendingReply !== currentReply) return;
       currentReply.signal.throwIfAborted();
-      if (event === "status" && typeof data?.stage === "string"
+      if (event === "session" && typeof data?.id === "string"
+          && data.id.length > 0 && data.id.length <= 512
+          && data.id === data.id.trim() && !/[\u0000-\u001f\u007f]/.test(data.id)) {
+        agentSessionId = data.id;
+      } else if (event === "status" && typeof data?.stage === "string"
           && Object.hasOwn(PROGRESS_MESSAGES, data.stage)) {
         progressMessage = PROGRESS_MESSAGES[data.stage];
         showProgress();
@@ -269,6 +276,7 @@ async function submitMessage(text) {
     if (!completed) throw new Error("The response ended before it was complete.");
   } catch (error) {
     if (pendingReply !== currentReply) return;
+    agentSessionId = null;
     if (!input.value.trim()) input.value = message;
     clearTimeout(renderTimer);
     paint();
@@ -317,6 +325,7 @@ resetButton.addEventListener("click", () => {
   pendingReply?.abort();
   pendingReply = null;
   history.length = 0;
+  agentSessionId = null;
   messages.replaceChildren();
   welcome.hidden = false;
   conversation.hidden = true;

@@ -18,7 +18,7 @@ from opentelemetry import metrics, trace
 from opentelemetry._logs import get_logger_provider
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 LOG = logging.getLogger("ski_school.bridge")
@@ -119,6 +119,50 @@ class Message(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     message: str = Field(min_length=1, max_length=2000)
     history: list[Exchange] = Field(default_factory=list, max_length=5)
+    agent_session_id: str | None = Field(default=None, min_length=1, max_length=512)
+
+    @field_validator("agent_session_id", mode="before")
+    @classmethod
+    def validate_agent_session_id(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or (
+            not 1 <= len(value) <= 512
+            or value != value.strip()
+            or any(not character.isprintable() for character in value)
+        ):
+            raise ValueError("Invalid agent session ID.")
+        return value
+
+
+def valid_agent_session_id(value: object) -> str | None:
+    if (
+        isinstance(value, str)
+        and 1 <= len(value) <= 512
+        and value == value.strip()
+        and all(character.isprintable() for character in value)
+    ):
+        return value
+    return None
+
+
+def event_agent_session_id(event: dict) -> str | None:
+    response_data = event.get("response")
+    if not isinstance(response_data, dict):
+        return None
+    if "agent_session_id" in response_data:
+        session_id = valid_agent_session_id(response_data["agent_session_id"])
+        if session_id is None:
+            raise UpstreamError("invalid_agent_session_id")
+        return session_id
+    metadata = response_data.get("metadata")
+    if isinstance(metadata, dict):
+        if "ski_school_agent_session_id" in metadata:
+            session_id = valid_agent_session_id(metadata["ski_school_agent_session_id"])
+            if session_id is None:
+                raise UpstreamError("invalid_agent_session_id")
+            return session_id
+    return None
 
 
 @asynccontextmanager
@@ -303,7 +347,10 @@ def log_upstream_failure(result: httpx.Response | None, response_status: str | N
     )
 
 
-async def generate(messages: list[dict[str, str]]) -> tuple[str, str | None]:
+async def generate(
+    messages: list[dict[str, str]],
+    agent_session_id: str | None,
+) -> tuple[str, str | None, str | None]:
     result = None
     response_status = None
     try:
@@ -317,11 +364,14 @@ async def generate(messages: list[dict[str, str]]) -> tuple[str, str | None]:
         ) as span:
             headers = {"Authorization": f"Bearer {token.token}"}
             TraceContextTextMapPropagator().inject(headers)
+            body: dict[str, object] = {"input": messages, "stream": False, "store": False}
+            if agent_session_id is not None:
+                body["agent_session_id"] = agent_session_id
             try:
                 result = await app.state.client.post(
                     "responses",
                     headers=headers,
-                    json={"input": messages, "stream": False, "store": False},
+                    json=body,
                 )
             except (httpx.HTTPError, asyncio.CancelledError):
                 span.set_status(trace.StatusCode.ERROR)
@@ -336,7 +386,10 @@ async def generate(messages: list[dict[str, str]]) -> tuple[str, str | None]:
         response_status = status if isinstance(status, str) and status in (
             "completed", "failed", "incomplete", "cancelled", "queued", "in_progress",
         ) else "invalid"
-        return completed_reply(payload)
+        session_id = event_agent_session_id({"response": payload})
+        if agent_session_id is not None and session_id is not None and session_id != agent_session_id:
+            raise UpstreamError("agent_session_mismatch")
+        return (*completed_reply(payload), session_id or agent_session_id)
     except (AzureError, httpx.HTTPError, ValueError, UpstreamError) as error:
         log_upstream_failure(result, response_status, error)
         raise UpstreamError from None
@@ -367,7 +420,11 @@ def stream_event(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=True)}\n\n"
 
 
-async def stream_reply(request: Request, messages: list[dict[str, str]]):
+async def stream_reply(
+    request: Request,
+    messages: list[dict[str, str]],
+    agent_session_id: str | None,
+):
     result = None
     response_status = None
     outcome = "interrupted"
@@ -377,6 +434,7 @@ async def stream_reply(request: Request, messages: list[dict[str, str]]):
     started_at = clock()
     received_event = False
     received_answer = False
+    returned_session_id = agent_session_id
     with TRACER.start_as_current_span(
         "POST Foundry responses",
         kind=trace.SpanKind.CLIENT,
@@ -390,9 +448,12 @@ async def stream_reply(request: Request, messages: list[dict[str, str]]):
                 token = await app.state.credential.get_token(SCOPE)
                 headers = {"Authorization": f"Bearer {token.token}", "Accept": "text/event-stream"}
                 TraceContextTextMapPropagator().inject(headers)
+                body: dict[str, object] = {"input": messages, "stream": True, "store": False}
+                if agent_session_id is not None:
+                    body["agent_session_id"] = agent_session_id
                 async with app.state.client.stream(
                     "POST", "responses", headers=headers,
-                    json={"input": messages, "stream": True, "store": False},
+                    json=body,
                 ) as result:
                     span.set_attribute("http.status_code", result.status_code)
                     result.raise_for_status()
@@ -404,6 +465,13 @@ async def stream_reply(request: Request, messages: list[dict[str, str]]):
                         if not received_event:
                             span.set_attribute("chat.first_upstream_event_ms", round((clock() - started_at) * 1000))
                             received_event = True
+                        event_session_id = event_agent_session_id(event)
+                        if event_session_id is not None:
+                            if returned_session_id is not None and event_session_id != returned_session_id:
+                                raise UpstreamError("agent_session_mismatch")
+                            if returned_session_id is None:
+                                returned_session_id = event_session_id
+                                yield stream_event("session", {"id": event_session_id})
                         kind = event["type"]
                         if kind == "response.output_text.delta":
                             text = event.get("delta")
@@ -488,14 +556,17 @@ async def send(request: Request):
     messages.append({"role": "user", "content": message.message})
     if "text/event-stream" in request.headers.get("accept", "").lower():
         return StreamingResponse(
-            stream_reply(request, messages), media_type="text/event-stream",
+            stream_reply(request, messages, message.agent_session_id), media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
     try:
         async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
-            reply, model = await generate(messages)
+            reply, model, agent_session_id = await generate(messages, message.agent_session_id)
     except (UpstreamError, TimeoutError) as error:
         if isinstance(error, TimeoutError):
             LOG.warning("Foundry response exceeded the request deadline")
         return response({"error": UNAVAILABLE}, 503)
-    return response({"reply": reply, "model": model})
+    result = {"reply": reply, "model": model}
+    if agent_session_id is not None:
+        result["agent_session_id"] = agent_session_id
+    return response(result)

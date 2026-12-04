@@ -16,7 +16,8 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 from agent_framework import (
-    Agent, ChatContext, ChatMiddleware, ChatResponse, ChatResponseUpdate, Content, MCPStreamableHTTPTool,
+    Agent, ChatContext, ChatMiddleware, ChatResponse, ChatResponseUpdate, Content, ContextProvider,
+    MCPStreamableHTTPTool, SessionContext,
 )
 from agent_framework.openai import OpenAIChatClient
 from agent_framework_foundry_hosting import ResponsesHostServer
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
 
 GATEWAY_TOKEN_SCOPE = "https://ai.gateway.azure.com/.default"
 MODEL_METADATA_KEY = "ski_school_served_model"
+SESSION_METADATA_KEY = "ski_school_agent_session_id"
 LOG = logging.getLogger("ski_school.agent")
 HISTORICAL_TOOL = "open-meteo-historical___get_historical_weather"
 FORECAST_TOOL = "open-meteo-forecast___get_weather_forecast"
@@ -156,7 +158,22 @@ class RequireCompletedModelStream(ChatMiddleware):
         await call_next()
 
 
-def annotate_response(event: Any, model: str | None) -> Any:
+class CurrentUtcDateTimeProvider(ContextProvider):
+    async def before_run(
+        self,
+        *,
+        agent: Any,
+        session: Any,
+        context: SessionContext,
+        state: dict[str, Any],
+    ) -> None:
+        context.extend_instructions(
+            self.source_id,
+            "Current UTC date/time: " + datetime.now(UTC).isoformat(timespec="minutes"),
+        )
+
+
+def annotate_response(event: Any, model: str | None, session_id: str | None) -> Any:
     if not isinstance(event, dict) or "response" not in event:
         return event
     body = event["response"]
@@ -168,6 +185,11 @@ def annotate_response(event: Any, model: str | None) -> Any:
     metadata = dict(metadata or {})
     # Never accept attribution seeded by caller-supplied request metadata.
     metadata.pop(MODEL_METADATA_KEY, None)
+    metadata.pop(SESSION_METADATA_KEY, None)
+    if session_id is not None:
+        if len(metadata) >= 16:
+            raise ValueError("Responses metadata has no available slot for the hosted session ID.")
+        metadata[SESSION_METADATA_KEY] = session_id
     if event.get("type") == "response.completed" and model is not None and len(metadata) < 16:
         metadata[MODEL_METADATA_KEY] = model
     return {**event, "response": {**body, "metadata": metadata}}
@@ -176,6 +198,18 @@ def annotate_response(event: Any, model: str | None) -> Any:
 class AttributingResponsesHostServer(ResponsesHostServer):
     def response_handler(self, fn: ResponseHandler) -> ResponseHandler:
         super().response_handler(fn)
+        session_id = os.environ.get("FOUNDRY_AGENT_SESSION_ID") or None
+        is_hosted = bool(
+            os.environ.get("FOUNDRY_HOSTING_ENVIRONMENT") or os.environ.get("FOUNDRY_PROJECT_ARM_ID")
+        )
+        if is_hosted and session_id is None:
+            raise ValueError("FOUNDRY_AGENT_SESSION_ID is required in the hosted agent runtime.")
+        if session_id is not None and (
+            len(session_id) > 512
+            or session_id != session_id.strip()
+            or any(not character.isprintable() for character in session_id)
+        ):
+            raise ValueError("FOUNDRY_AGENT_SESSION_ID is invalid.")
         # Wrap through the public registrar; do not access the host's private handler.
         async def with_attribution(
             request: CreateResponse,
@@ -199,7 +233,7 @@ class AttributingResponsesHostServer(ResponsesHostServer):
                     finally:
                         # Do not leak context while the generator is suspended at yield.
                         attribution.reset(token)
-                    yield annotate_response(event, state.model)
+                    yield annotate_response(event, state.model, session_id)
             finally:
                 close = getattr(iterator, "aclose", None)
                 if close is not None:
@@ -726,37 +760,40 @@ def create_server() -> ResponsesHostServer:
         timeout=30.0,
     )
 
-    def create_agent() -> Agent:
-        return Agent(
-            client=client,
-            middleware=[RequireCompletedModelStream()],
-            name="michigan-skiing",
-            instructions=INSTRUCTIONS + "\nCurrent UTC date/time: " + datetime.now(UTC).isoformat(timespec="minutes"),
-            tools=[
-                GatewayMCPTools(
-                    name=server.name,
-                    url=server.url,
-                    tool_name_prefix=server.tool_prefix,
-                    http_client=mcp_transport,
-                    load_prompts=False,
-                    request_timeout=30,
-                    max_discovery_pages=2,
-                    max_discovery_items=32,
-                )
-                for server in mcp_servers
-            ],
-            default_options={"store": False, "allow_multiple_tool_calls": True},
-        )
-    server = AttributingResponsesHostServer(agent=create_agent, history_source="agent_server")
+    agent = Agent(
+        client=client,
+        middleware=[RequireCompletedModelStream()],
+        name="michigan-skiing",
+        instructions=INSTRUCTIONS,
+        context_providers=[CurrentUtcDateTimeProvider(source_id="current-utc-datetime")],
+        tools=[
+            GatewayMCPTools(
+                name=server.name,
+                url=server.url,
+                tool_name_prefix=server.tool_prefix,
+                http_client=mcp_transport,
+                load_prompts=False,
+                request_timeout=30,
+                max_discovery_pages=2,
+                max_discovery_items=32,
+            )
+            for server in mcp_servers
+        ],
+        default_options={"store": False, "allow_multiple_tool_calls": True},
+    )
+    server = AttributingResponsesHostServer(agent=agent, history_source="agent_server")
     @server.shutdown_handler
     async def close_clients() -> None:
         try:
-            await gateway.close()
+            await agent.close()
         finally:
             try:
-                await mcp_transport.aclose()
+                await gateway.close()
             finally:
-                await credential.close()
+                try:
+                    await mcp_transport.aclose()
+                finally:
+                    await credential.close()
     return server
 if __name__ == "__main__":
     create_server().run()
