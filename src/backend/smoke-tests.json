@@ -74,20 +74,20 @@
     },
     {
       "id": "live_forecast",
-      "description": "Exercises forecast retrieval with an Open-Meteo source URL and customary temperature units, independent of link formatting.",
-      "prompt": "Give a brief summary of the next 24 hours of available weather forecast for Whistler Blackcomb in British Columbia, Canada. Resolve the resort and use only verified coordinates if required. Include forecast temperatures in Fahrenheit, snow or rain, coverage dates, and source URLs (plain URLs or Markdown links are both acceptable). Do not infer lift availability from weather. If no forecast measurements can be retrieved, include SMOKE_DATA_UNAVAILABLE rather than substituting general advice.",
+      "description": "Requires forecast temperatures, rain and snow for the next 24 hours, with an Open-Meteo source URL and no failure marker when the required data are complete.",
+      "prompt": "Give a brief summary of the next 24 hours of weather forecast for Whistler Blackcomb in British Columbia, Canada. Resolve the resort and use only verified coordinates if required. Include forecast temperatures in Fahrenheit, rain and snowfall amounts with units, actual coverage dates and times with timezone, and source URLs (plain URLs or Markdown links are both acceptable). Label the weather fields Coverage, Temperature, Rain and Snowfall; any layout is acceptable. Zero rain or snowfall is valid measured data, not unavailable data. Do not infer lift availability from weather or invent missing measurements or coverage. Include SMOKE_DATA_UNAVAILABLE if any required temperature, rain or snowfall measurements or any of the requested 24-hour coverage cannot be retrieved or verified; identify the missing fields or coverage and distinguish retrieval errors from partial data. When all required measurements and coverage are retrieved, do not emit or quote that marker, including in an explanation that it does not apply. Do not substitute general advice for missing data.",
       "assertions": {
-        "contains_all": ["whistler", "forecast", "https://", "open-meteo.com"],
+        "contains_all": ["whistler", "forecast", "https://", "open-meteo.com", "coverage", "temperature", "rain", "snowfall"],
         "contains_any": ["fahrenheit", "\u00b0f", "\u00b0 f", "degrees f"],
         "contains_none": ["SMOKE_DATA_UNAVAILABLE", "all tools are unavailable", "unable to retrieve any data", "could not retrieve any data"]
       }
     },
     {
       "id": "live_historical_weather",
-      "description": "Exercises a short Chamonix historical weather interval with an Open-Meteo source URL, without asserting fixed measurements or link formatting.",
-      "prompt": "Retrieve daily historical weather for the Chamonix ski area in France for January 5 through January 7, 2025, using verified location coordinates. Keep the answer brief. Include mean temperature in Fahrenheit, snowfall and precipitation in inches, actual date coverage, and the weather source URL (a plain URL or Markdown link is acceptable). Distinguish modeled weather from resort-reported conditions. If no historical measurements can be retrieved, include SMOKE_DATA_UNAVAILABLE rather than substituting general advice.",
+      "description": "Requires all three requested Chamonix historical days and measurements with an Open-Meteo source URL; incomplete data remain a smoke failure.",
+      "prompt": "Retrieve daily historical weather for the Chamonix ski area in France for January 5 through January 7, 2025, using verified location coordinates. Keep the answer brief. Include mean temperature in Fahrenheit, snowfall and precipitation in inches for each of the three requested days, actual date coverage, and the weather source URL (a plain URL or Markdown link is acceptable). Label the measurement fields Mean temperature, Snowfall and Precipitation, and write each day's date as YYYY-MM-DD; any layout is acceptable. Distinguish modeled weather from resort-reported conditions. Zero snowfall or precipitation is valid measured data, not unavailable data. Do not invent missing measurements or treat partial data as complete. Include SMOKE_DATA_UNAVAILABLE if any requested day or any required temperature, snowfall or precipitation measurement cannot be retrieved or verified; identify the missing dates or fields and distinguish retrieval errors from partial data. When all three days and all required measurements are retrieved, do not emit or quote that marker, including in an explanation that it does not apply. Do not substitute general advice for missing data.",
       "assertions": {
-        "contains_all": ["chamonix", "2025", "open-meteo.com", "https://"],
+        "contains_all": ["chamonix", "2025", "open-meteo.com", "https://", "2025-01-05", "2025-01-06", "2025-01-07", "mean temperature", "snowfall", "precipitation"],
         "contains_any": ["fahrenheit", "\u00b0f", "\u00b0 f", "degrees f"],
         "contains_none": ["SMOKE_DATA_UNAVAILABLE", "all tools are unavailable", "unable to retrieve any data", "could not retrieve any data"]
       }
