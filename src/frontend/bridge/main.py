@@ -371,6 +371,12 @@ async def stream_reply(request: Request, messages: list[dict[str, str]]):
     result = None
     response_status = None
     outcome = "interrupted"
+    # Older browser bundles reject new SSE event types.
+    progress_enabled = request.headers.get("x-ski-school-progress") == "1"
+    clock = asyncio.get_running_loop().time
+    started_at = clock()
+    received_event = False
+    received_answer = False
     with TRACER.start_as_current_span(
         "POST Foundry responses",
         kind=trace.SpanKind.CLIENT,
@@ -379,7 +385,7 @@ async def stream_reply(request: Request, messages: list[dict[str, str]]):
         set_status_on_exception=False,
     ) as span:
         try:
-            yield ": connected\n\n"
+            yield stream_event("status", {"stage": "connecting"}) if progress_enabled else ": connected\n\n"
             async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
                 token = await app.state.credential.get_token(SCOPE)
                 headers = {"Authorization": f"Bearer {token.token}", "Accept": "text/event-stream"}
@@ -395,6 +401,9 @@ async def stream_reply(request: Request, messages: list[dict[str, str]]):
                     length = 0
                     previous_part = None
                     async for event in upstream_events(result):
+                        if not received_event:
+                            span.set_attribute("chat.first_upstream_event_ms", round((clock() - started_at) * 1000))
+                            received_event = True
                         kind = event["type"]
                         if kind == "response.output_text.delta":
                             text = event.get("delta")
@@ -407,6 +416,9 @@ async def stream_reply(request: Request, messages: list[dict[str, str]]):
                             length += len(text)
                             if length > MAX_REPLY_LENGTH:
                                 raise UpstreamError("reply_too_large")
+                            if not received_answer and text.strip():
+                                span.set_attribute("chat.first_answer_delta_ms", round((clock() - started_at) * 1000))
+                                received_answer = True
                             yield stream_event("delta", {"text": text})
                         elif kind == "response.completed":
                             response_status = "completed"
@@ -420,6 +432,14 @@ async def stream_reply(request: Request, messages: list[dict[str, str]]):
                         elif kind in ("error", "response.failed", "response.incomplete", "response.cancelled"):
                             response_status = kind.removeprefix("response.")
                             raise UpstreamError("response_not_completed")
+                        elif progress_enabled and kind in ("response.created", "response.in_progress"):
+                            yield stream_event("status", {"stage": "working"})
+                        elif progress_enabled and kind == "response.output_item.added":
+                            item = event.get("item")
+                            if isinstance(item, dict) and item.get("type") in ("function_call", "mcp_call"):
+                                yield stream_event("status", {"stage": "checking_sources"})
+                            else:
+                                yield ": progress\n\n"
                         else:
                             yield ": progress\n\n"
                     raise UpstreamError("missing_stream_completion")

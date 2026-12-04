@@ -15,6 +15,11 @@ const suggestions = document.querySelectorAll("[data-prompt]");
 const MAX_EXCHANGES = 5;
 const MAX_REQUEST_BYTES = 24 * 1024;
 const MAX_REPLY_LENGTH = 1024 * 1024;
+const PROGRESS_MESSAGES = {
+  connecting: "Connecting to Ski School...",
+  working: "Ski School is working on your request...",
+  checking_sources: "Ski School is checking available sources...",
+};
 const encoder = new TextEncoder();
 const history = [];
 let pendingReply = null;
@@ -168,14 +173,33 @@ async function submitMessage(text) {
   conversation.hidden = false;
   appendMessage("user", message);
   input.value = "";
-  replyStatus.textContent = "Ski School is thinking...";
   const assistant = appendMessage("assistant", "");
   const body = assistant.querySelector(".message-body");
   body.hidden = true;
   assistant.setAttribute("aria-busy", "true");
+  const progress = document.createElement("p");
+  progress.className = "message-state";
+  const progressText = document.createElement("span");
+  const elapsedText = document.createElement("span");
+  elapsedText.setAttribute("aria-hidden", "true");
+  progress.append(progressText, elapsedText);
+  assistant.append(progress);
+  const startedAt = performance.now();
+  let progressMessage = "Sending your request...";
   let reply = "";
   let renderTimer = null;
   let completed = false;
+  function showProgress() {
+    if (pendingReply !== currentReply) return;
+    const elapsed = Math.floor((performance.now() - startedAt) / 1000);
+    const text = progressMessage + (elapsed >= 15 && !reply.trim()
+      ? " No answer yet. You can stop this request." : "");
+    progressText.textContent = text;
+    elapsedText.textContent = ` ${elapsed}s elapsed`;
+    if (replyStatus.textContent !== text) replyStatus.textContent = text;
+  }
+  showProgress();
+  const progressTimer = setInterval(showProgress, 1000);
   function paint() {
     renderTimer = null;
     if (pendingReply !== currentReply) return;
@@ -189,7 +213,11 @@ async function submitMessage(text) {
   try {
     const result = await fetch("/api/messages", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        "X-Ski-School-Progress": "1",
+      },
       body: messageBody(message),
       cache: "no-store",
       credentials: "omit",
@@ -206,11 +234,16 @@ async function submitMessage(text) {
     for await (const { event, data } of readEvents(result)) {
       if (pendingReply !== currentReply) return;
       currentReply.signal.throwIfAborted();
-      if (event === "delta" && typeof data?.text === "string") {
+      if (event === "status" && typeof data?.stage === "string"
+          && Object.hasOwn(PROGRESS_MESSAGES, data.stage)) {
+        progressMessage = PROGRESS_MESSAGES[data.stage];
+        showProgress();
+      } else if (event === "delta" && typeof data?.text === "string") {
         reply += data.text;
         if (reply.length > MAX_REPLY_LENGTH) throw new Error("The response is too large.");
-        if (reply.trim() && replyStatus.textContent !== "Ski School is responding...") {
-          replyStatus.textContent = "Ski School is responding...";
+        if (reply.trim()) {
+          progressMessage = "Ski School is responding...";
+          showProgress();
         }
         if (renderTimer === null) renderTimer = setTimeout(paint, 60);
       } else if (event === "done" && typeof data?.reply === "string" && data.reply.trim()
@@ -250,6 +283,8 @@ async function submitMessage(text) {
       : `${error.message} You can send the message again.`;
   } finally {
     clearTimeout(renderTimer);
+    clearInterval(progressTimer);
+    progress.remove();
     currentReply.abort();
     assistant.removeAttribute("aria-busy");
     if (pendingReply === currentReply) {
